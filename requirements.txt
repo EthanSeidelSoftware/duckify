@@ -1,0 +1,7 @@
+pycaw>=20240210
+comtypes>=1.4.4
+psutil>=5.9.8
+pywin32>=306
+customtkinter>=5.2.2
+pillow>=11.0.0
+pystray>=0.19.5
