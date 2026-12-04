@@ -2,7 +2,7 @@
 An audio application, with the primary purpose of automatically ducking applications with priority
 
 # Features
-![Project Screenshot](images/screenshot.png)
+![Project Screenshot](images/DUCKIFYScreenshot.png)
 
 Duckify provides several features for audio
 - **Priority-Based Audio Ducking:** based on a priority, higher apps duck apps below them,
