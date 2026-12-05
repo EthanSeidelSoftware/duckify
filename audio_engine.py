@@ -5,7 +5,8 @@ Real-time Windows Core Audio (WASAPI) engine for Duckify.
 
 Responsibilities:
 - Discovers all active application audio streams, groups helper processes (e.g.
-  `steamwebhelper.exe` under `steam.exe`), and registers new apps.
+  `steamwebhelper.exe` under `steam.exe`), and registers new apps across active
+  render endpoints.
 - Tracks each app's un-ducked baseline volume so user slider changes are respected.
 - Evaluates top-down priority rules against live peak meter values.
 - Smoothly ramps volume down (Duck Time) and back up (Release Time) to Ducked Volume.
@@ -20,18 +21,51 @@ from __future__ import annotations
 import os
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Dict, List, Optional
 
 import comtypes
-from pycaw.pycaw import AudioUtilities, IAudioMeterInformation, ISimpleAudioVolume
+from pycaw.pycaw import (
+    AudioSession,
+    AudioUtilities,
+    EDataFlow,
+    IAudioMeterInformation,
+    IAudioSessionControl2,
+    ISimpleAudioVolume,
+)
 
 from audio_router import AudioRouter
 from config_manager import ConfigManager, normalize_app_name
+from process_loopback import ProcessLoopbackMeter
 from window_monitor import get_app_monitor_placements, get_foreground_app_name
 
 
 SYSTEM_SOUNDS_NAME = "System Sounds"
+DEVICE_STATE_ACTIVE = 0x00000001
+AUDIO_SESSION_STATE_ACTIVE = 1
+
+
+@dataclass
+class EndpointAudioSession:
+    """A Windows audio session associated with its render endpoint."""
+
+    session: object
+    endpoint_id: str
+    endpoint_name: str
+    is_default_endpoint: bool = False
+
+    def __getattr__(self, name: str):
+        return getattr(self.session, name)
+
+
+@dataclass
+class AudioStreamState:
+    """Meter and ignore state for one Windows audio session."""
+
+    stream_id: str
+    label: str
+    peak_level: float = 0.0
+    is_ignored: bool = False
 
 
 @dataclass
@@ -51,6 +85,7 @@ class AppAudioState:
     focus_peek_until: float = 0.0         # Timestamp until which notification audio fades in
     focus_peek_cooldown_until: float = 0.0
     status_label: str = "Active"          # Human-readable status for the UI
+    streams: List[AudioStreamState] = field(default_factory=list)
 
 
 class DuckifyEngine:
@@ -69,6 +104,10 @@ class DuckifyEngine:
         self._running = False
         self._thread: Optional[threading.Thread] = None
         self._own_pid = os.getpid()
+        self._session_original_volumes: Dict[str, float] = {}
+        self._session_original_mutes: Dict[str, bool] = {}
+        self._managed_session_ids: set[str] = set()
+        self._process_loopback_meters: Dict[int, ProcessLoopbackMeter] = {}
 
     def start(self) -> None:
         """Starts the background audio processing thread."""
@@ -95,7 +134,11 @@ class DuckifyEngine:
                 state = self._apps.get(app_name)
                 if state:
                     if state.is_active or cfg.show_inactive_apps:
-                        ordered_states.append(AppAudioState(**vars(state)))
+                        state_copy = AppAudioState(**vars(state))
+                        state_copy.streams = [
+                            AudioStreamState(**vars(stream)) for stream in state.streams
+                        ]
+                        ordered_states.append(state_copy)
                 elif cfg.show_inactive_apps:
                     ordered_states.append(
                         AppAudioState(
@@ -131,6 +174,7 @@ class DuckifyEngine:
                 time.sleep(self.TICK_INTERVAL_SEC)
         finally:
             self._restore_all_sessions()
+            self._stop_process_loopback_meters()
             comtypes.CoUninitialize()
 
     def _discover_sessions(self) -> Dict[str, list]:
@@ -142,12 +186,14 @@ class DuckifyEngine:
         grouped: Dict[str, list] = {}
 
         try:
-            sessions = AudioUtilities.GetAllSessions()
+            sessions = self._get_all_device_sessions()
         except Exception:
             return grouped
 
         for session in sessions:
             try:
+                if session.State != AUDIO_SESSION_STATE_ACTIVE:
+                    continue
                 if session.Process is not None:
                     if session.Process.pid == self._own_pid:
                         continue
@@ -165,12 +211,19 @@ class DuckifyEngine:
             except Exception:
                 continue
 
+        self._sync_discord_loopback_meters(grouped)
+
         with self._lock:
             for state in self._apps.values():
                 state.is_active = False
 
             for app_name, app_sessions in grouped.items():
                 self.config_manager.ensure_app_registered(app_name)
+
+                for session, _stream_id, runtime_id, _label, _legacy_id in self._stream_identities(app_sessions):
+                    if runtime_id not in self._session_original_volumes:
+                        self._session_original_volumes[runtime_id] = self._read_session_volume(session)
+                        self._session_original_mutes[runtime_id] = self._read_session_mute(session)
 
                 if app_name not in self._apps:
                     initial_vol = self._read_session_volume(app_sessions[0])
@@ -184,33 +237,157 @@ class DuckifyEngine:
 
         return grouped
 
+    def _sync_discord_loopback_meters(self, grouped_sessions: Dict[str, list]) -> None:
+        discord_sessions = next(
+            (
+                sessions
+                for app_name, sessions in grouped_sessions.items()
+                if app_name.lower() == "discord.exe"
+            ),
+            [],
+        )
+        desired_process_ids = set()
+        for session in discord_sessions:
+            try:
+                process_id = int(session.ProcessId)
+                if process_id > 0:
+                    desired_process_ids.add(process_id)
+            except Exception:
+                continue
+
+        for process_id in desired_process_ids:
+            if process_id not in self._process_loopback_meters:
+                meter = ProcessLoopbackMeter(process_id)
+                self._process_loopback_meters[process_id] = meter
+                meter.start()
+
+        for process_id in list(self._process_loopback_meters):
+            if process_id not in desired_process_ids:
+                self._process_loopback_meters.pop(process_id).stop()
+
+    def _stop_process_loopback_meters(self) -> None:
+        meters = list(self._process_loopback_meters.values())
+        self._process_loopback_meters.clear()
+        for meter in meters:
+            meter.stop()
+
+    @staticmethod
+    def _get_all_device_sessions() -> List[EndpointAudioSession]:
+        """Enumerates sessions from every active Windows render endpoint."""
+        device_enumerator = AudioUtilities.GetDeviceEnumerator()
+        endpoints = device_enumerator.EnumAudioEndpoints(
+            EDataFlow.eRender.value,
+            DEVICE_STATE_ACTIVE,
+        )
+        sessions: List[EndpointAudioSession] = []
+        try:
+            default_endpoint_id = str(AudioUtilities.GetSpeakers().id)
+        except Exception:
+            default_endpoint_id = ""
+
+        for index in range(endpoints.GetCount()):
+            try:
+                endpoint = AudioUtilities.CreateDevice(endpoints.Item(index))
+                endpoint_id = str(endpoint.id)
+                endpoint_name = str(endpoint.FriendlyName or endpoint_id)
+                session_enumerator = endpoint.AudioSessionManager.GetSessionEnumerator()
+
+                for session_index in range(session_enumerator.GetCount()):
+                    try:
+                        control = session_enumerator.GetSession(session_index)
+                        if control is None:
+                            continue
+                        control2 = control.QueryInterface(IAudioSessionControl2)
+                        sessions.append(
+                            EndpointAudioSession(
+                                session=AudioSession(control2),
+                                endpoint_id=endpoint_id,
+                                endpoint_name=endpoint_name,
+                                is_default_endpoint=endpoint_id == default_endpoint_id,
+                            )
+                        )
+                    except Exception:
+                        continue
+            except Exception:
+                continue
+
+        return sessions
+
     def _tick_audio_envelope(self, grouped_sessions: Dict[str, list], now: float) -> None:
         """Evaluates priority ducking + Focus Mode and updates session volumes smoothly."""
         cfg = self.config_manager.config
         raw_fg = get_foreground_app_name() if cfg.focus_mode_enabled else None
         foreground_app = normalize_app_name(raw_fg) if raw_fg else None
+        ignored_streams = set(cfg.ignored_audio_streams)
 
         with self._lock:
+            managed_sessions: Dict[str, list] = {}
+            discord_meter_status: Dict[str, str] = {}
             for app_name, sessions in grouped_sessions.items():
                 state = self._apps.get(app_name)
                 if not state:
                     continue
 
                 peak = 0.0
-                for session in sessions:
-                    try:
-                        meter = session._ctl.QueryInterface(IAudioMeterInformation)
-                        peak = max(peak, float(meter.GetPeakValue()))
-                    except Exception:
-                        pass
+                state.streams = []
+                included_sessions = []
+                for session, stream_id, runtime_id, label, legacy_id in self._stream_identities(sessions):
+                    is_ignored = stream_id in ignored_streams or legacy_id in ignored_streams
+                    if is_ignored:
+                        self._restore_ignored_session(session, runtime_id)
+                        state.streams.append(
+                            AudioStreamState(stream_id, label, is_ignored=True)
+                        )
+                        continue
+
+                    included_sessions.append(session)
+                    stream_peak = 0.0
+                    if app_name.lower() == "discord.exe":
+                        try:
+                            process_id = int(session.ProcessId)
+                        except Exception:
+                            discord_meter_status[app_name] = "Process Meter Unavailable"
+                        else:
+                            process_meter = self._process_loopback_meters.get(process_id)
+                            if process_meter and process_meter.ready:
+                                stream_peak = process_meter.peak_level
+                            elif process_meter and process_meter.error:
+                                discord_meter_status[app_name] = "Process Meter Unavailable"
+                            else:
+                                discord_meter_status[app_name] = "Process Meter Starting"
+                    else:
+                        try:
+                            meter = session._ctl.QueryInterface(IAudioMeterInformation)
+                            stream_peak = max(0.0, float(meter.GetPeakValue()))
+                        except Exception:
+                            pass
+                    peak = max(peak, stream_peak)
+                    state.streams.append(
+                        AudioStreamState(stream_id, label, stream_peak)
+                    )
+
+                if included_sessions:
+                    managed_sessions[app_name] = included_sessions
+                else:
+                    state.target_multiplier = 1.0
+                    state.current_multiplier = 1.0
+                    state.is_muted = False
+                    state.is_triggering_duck = False
+                    state.is_being_ducked = False
+                    state.status_label = "All Streams Ignored"
                 state.peak_level = peak
 
             if cfg.focus_mode_enabled:
-                self._evaluate_focus_mode(grouped_sessions, foreground_app, now)
+                self._evaluate_focus_mode(managed_sessions, foreground_app, now)
             else:
-                self._evaluate_priority_ducking(grouped_sessions)
+                self._evaluate_priority_ducking(managed_sessions)
 
-            for app_name, sessions in grouped_sessions.items():
+            for app_name, status in discord_meter_status.items():
+                state = self._apps.get(app_name)
+                if state:
+                    state.status_label = status
+
+            for app_name, sessions in managed_sessions.items():
                 state = self._apps.get(app_name)
                 if not state:
                     continue
@@ -241,12 +418,29 @@ class DuckifyEngine:
                 else:
                     state.current_multiplier -= max_step
 
-                desired_volume = max(0.0, min(1.0, state.baseline_volume * state.current_multiplier))
                 should_mute = state.is_muted and state.current_multiplier <= 0.01
 
                 for session in sessions:
                     try:
                         vol_ctl = session._ctl.QueryInterface(ISimpleAudioVolume)
+                        runtime_id = self._runtime_session_id(session)
+                        if (
+                            not state.is_muted
+                            and abs(state.current_multiplier - 1.0) < 0.01
+                            and abs(state.target_multiplier - 1.0) < 0.01
+                        ):
+                            self._session_original_volumes[runtime_id] = float(
+                                vol_ctl.GetMasterVolume()
+                            )
+                        session_baseline = self._session_original_volumes.get(
+                            runtime_id,
+                            state.baseline_volume,
+                        )
+                        desired_volume = max(
+                            0.0,
+                            min(1.0, session_baseline * state.current_multiplier),
+                        )
+                        self._managed_session_ids.add(runtime_id)
                         if bool(vol_ctl.GetMute()) != should_mute:
                             vol_ctl.SetMute(should_mute, None)
                         if abs(float(vol_ctl.GetMasterVolume()) - desired_volume) > 0.005:
@@ -405,24 +599,124 @@ class DuckifyEngine:
     def _restore_all_sessions(self) -> None:
         """Restores all active sessions to their original baseline volume on exit."""
         try:
-            sessions = AudioUtilities.GetAllSessions()
+            sessions = self._get_all_device_sessions()
             with self._lock:
                 for session in sessions:
                     try:
+                        runtime_id = self._runtime_session_id(session)
+                        if runtime_id not in self._managed_session_ids:
+                            continue
                         app_name = (
                             normalize_app_name(session.Process.name())
                             if session.Process
                             else SYSTEM_SOUNDS_NAME
                         )
                         state = self._apps.get(app_name)
-                        if state:
-                            vol_ctl = session._ctl.QueryInterface(ISimpleAudioVolume)
-                            vol_ctl.SetMute(False, None)
-                            vol_ctl.SetMasterVolume(state.baseline_volume, None)
+                        vol_ctl = session._ctl.QueryInterface(ISimpleAudioVolume)
+                        vol_ctl.SetMute(self._session_original_mutes.get(runtime_id, False), None)
+                        baseline = self._session_original_volumes.get(
+                            runtime_id,
+                            state.baseline_volume if state else 1.0,
+                        )
+                        vol_ctl.SetMasterVolume(baseline, None)
                     except Exception:
                         continue
         except Exception:
             pass
+
+    @staticmethod
+    def _runtime_session_id(session) -> str:
+        """Returns an identifier unique to the current Windows session instance."""
+        endpoint_id = getattr(session, "endpoint_id", "")
+        try:
+            session_id = str(session.InstanceIdentifier or session.Identifier)
+        except Exception:
+            session_id = str(session.Identifier)
+        return f"{endpoint_id}|{session_id}"
+
+    @staticmethod
+    def _stream_identities(sessions: list) -> list:
+        """Builds persistent stream IDs, falling back to instance IDs when ambiguous."""
+        records = []
+        counts: Dict[str, int] = {}
+        legacy_counts: Dict[str, int] = {}
+        for session in sessions:
+            try:
+                identifier = str(session.Identifier or "")
+            except Exception:
+                identifier = ""
+            try:
+                instance_id = str(session.InstanceIdentifier or "")
+            except Exception:
+                instance_id = ""
+            endpoint_id = getattr(session, "endpoint_id", "")
+            is_default_endpoint = getattr(session, "is_default_endpoint", False)
+            session_identity = identifier or instance_id
+            base_id = f"{endpoint_id}|{session_identity}" if session_identity else ""
+            counts[base_id] = counts.get(base_id, 0) + 1
+            legacy_base_id = identifier or instance_id
+            if is_default_endpoint:
+                legacy_counts[legacy_base_id] = legacy_counts.get(legacy_base_id, 0) + 1
+            records.append(
+                (session, identifier, instance_id, base_id, endpoint_id, legacy_base_id, is_default_endpoint)
+            )
+
+        identities = []
+        for index, (
+            session,
+            _identifier,
+            instance_id,
+            base_id,
+            endpoint_id,
+            legacy_base_id,
+            is_default_endpoint,
+        ) in enumerate(records, start=1):
+            stream_id = base_id
+            if counts[base_id] > 1:
+                stream_id = f"{endpoint_id}|{instance_id}" if instance_id else f"{base_id}#{index}"
+            if not stream_id:
+                stream_id = f"{endpoint_id}|session#{index}" if endpoint_id else f"session#{index}"
+            try:
+                session_name = str(session.DisplayName or "").strip()
+            except Exception:
+                session_name = ""
+            if not session_name:
+                try:
+                    pid = session.ProcessId
+                except Exception:
+                    pid = "?"
+                session_name = f"Stream {index} (PID {pid})"
+            endpoint_name = getattr(session, "endpoint_name", "")
+            label = f"{endpoint_name} - {session_name}" if endpoint_name else session_name
+            runtime_id = f"{endpoint_id}|{instance_id or stream_id}"
+            legacy_id = ""
+            if is_default_endpoint:
+                legacy_id = legacy_base_id
+                if legacy_counts[legacy_base_id] > 1:
+                    legacy_id = instance_id or f"{legacy_base_id}#{index}"
+            identities.append((session, stream_id, runtime_id, label, legacy_id))
+        return identities
+
+    def _restore_ignored_session(self, session, runtime_id: str) -> None:
+        """Restores a stream once when it changes from managed to ignored."""
+        if runtime_id not in self._managed_session_ids:
+            return
+        try:
+            vol_ctl = session._ctl.QueryInterface(ISimpleAudioVolume)
+            vol_ctl.SetMute(self._session_original_mutes.get(runtime_id, False), None)
+            vol_ctl.SetMasterVolume(self._session_original_volumes.get(runtime_id, 1.0), None)
+            self._managed_session_ids.discard(runtime_id)
+        except Exception:
+            pass
+
+    @staticmethod
+    def _read_session_mute(session) -> bool:
+        """Safely reads the original mute state of a WASAPI session."""
+        try:
+            vol_ctl = session._ctl.QueryInterface(ISimpleAudioVolume)
+            return bool(vol_ctl.GetMute())
+        except Exception:
+            return False
 
     @staticmethod
     def _read_session_volume(session) -> float:
