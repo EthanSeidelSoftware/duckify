@@ -69,6 +69,7 @@ class DuckifyConfig:
 
     # UI preferences
     show_inactive_apps: bool = False
+    ignored_audio_streams: List[str] = field(default_factory=list)
 
 
 class ConfigManager:
@@ -109,6 +110,7 @@ class ConfigManager:
                     monitor_switching_enabled=bool(raw.get("monitor_switching_enabled", False)),
                     monitor_audio_map=dict(raw.get("monitor_audio_map", {})),
                     show_inactive_apps=bool(raw.get("show_inactive_apps", False)),
+                    ignored_audio_streams=list(raw.get("ignored_audio_streams", [])),
                 )
             except (OSError, ValueError, TypeError):
                 # Fall back to safe defaults if the config file is corrupted
@@ -201,4 +203,15 @@ class ConfigManager:
                 self.config.monitor_audio_map[monitor_name] = device_id
             else:
                 self.config.monitor_audio_map.pop(monitor_name, None)
+            self.save()
+
+    def set_audio_stream_ignored(self, stream_id: str, ignored: bool) -> None:
+        """Adds or removes a persistent audio stream exclusion."""
+        with self._lock:
+            ignored_streams = set(self.config.ignored_audio_streams)
+            if ignored:
+                ignored_streams.add(stream_id)
+            else:
+                ignored_streams.discard(stream_id)
+            self.config.ignored_audio_streams = sorted(ignored_streams)
             self.save()
