@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import ctypes
 from dataclasses import dataclass
-from typing import Dict, List, Optional, Set
+from typing import Dict, List, Optional, Set, Tuple
 
 import psutil
 import win32api
@@ -99,13 +99,9 @@ def get_foreground_app_name() -> Optional[str]:
 
 
 def get_app_monitor_placements() -> Dict[str, str]:
-    
-    # Maps executable names (e.g. 'chrome.exe') to the Windows monitor device name
-    # (e.g. '\\\\.\\DISPLAY2') containing their primary visible top-level window.
-
-    #Note: Windows WASAPI routes audio per-process/session rather than per-HWND,
-    # so monitor placement is resolved at the application level.
-    app_monitors: Dict[str, str] = {}
+    """Maps each app to its foreground window's monitor, or largest visible window."""
+    foreground_hwnd = win32gui.GetForegroundWindow()
+    candidates: Dict[str, Tuple[Tuple[bool, int], str]] = {}
     seen_hwnds: Set[int] = set()
 
     def _enum_window(hwnd: int, _param: object) -> bool:
@@ -124,18 +120,20 @@ def get_app_monitor_placements() -> Dict[str, str]:
                 return True
 
             app_name = resolve_process_name_from_hwnd(hwnd)
-            if not app_name or app_name in app_monitors:
+            if not app_name:
                 return True
 
             hmon = win32api.MonitorFromWindow(hwnd, win32con.MONITOR_DEFAULTTONEAREST)
             mon_info = win32api.GetMonitorInfo(hmon)
             device_name = mon_info.get("Device")
             if device_name:
-                app_monitors[app_name] = device_name
+                score = (hwnd == foreground_hwnd, (right - left) * (bottom - top))
+                if app_name not in candidates or score > candidates[app_name][0]:
+                    candidates[app_name] = (score, device_name)
         except Exception:
             pass
 
         return True
 
     win32gui.EnumWindows(_enum_window, None)
-    return app_monitors
+    return {app_name: monitor for app_name, (_score, monitor) in candidates.items()}

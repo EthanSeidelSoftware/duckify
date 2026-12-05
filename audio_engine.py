@@ -9,7 +9,8 @@ Responsibilities:
   render endpoints.
 - Tracks each app's un-ducked baseline volume so user slider changes are respected.
 - Evaluates top-down priority rules against live peak meter values.
-- Smoothly ramps volume down (Duck Time) and back up (Release Time) to Ducked Volume.
+- Smoothly ramps volume down (Duck Time), holds for the configured fade-back delay,
+  then ramps back up (Release Time).
 - Implements Focus Mode: mutes unfocused non-exempt apps, and allows `System Sounds`
   notification chimes to peek on a clear rising spike.
 - Coordinates per-app audio output routing when a window moves to a mapped monitor
@@ -18,6 +19,7 @@ Responsibilities:
 
 from __future__ import annotations
 
+import logging
 import os
 import threading
 import time
@@ -34,7 +36,7 @@ from pycaw.pycaw import (
     ISimpleAudioVolume,
 )
 
-from audio_router import AudioRouter
+from audio_router import AudioRouter, AudioRoutingError
 from config_manager import ConfigManager, normalize_app_name
 from process_loopback import ProcessLoopbackMeter
 from window_monitor import get_app_monitor_placements, get_foreground_app_name
@@ -43,6 +45,7 @@ from window_monitor import get_app_monitor_placements, get_foreground_app_name
 SYSTEM_SOUNDS_NAME = "System Sounds"
 DEVICE_STATE_ACTIVE = 0x00000001
 AUDIO_SESSION_STATE_ACTIVE = 1
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -82,6 +85,7 @@ class AppAudioState:
     prev_peak_level: float = 0.0          # Previous tick peak meter for spike detection
     is_triggering_duck: bool = False      # True if exceeding sensitivity threshold
     is_being_ducked: bool = False         # True if lowered by a higher-priority app
+    duck_release_until: float = 0.0        # Time when a delayed release may begin
     focus_peek_until: float = 0.0         # Timestamp until which notification audio fades in
     focus_peek_cooldown_until: float = 0.0
     status_label: str = "Active"          # Human-readable status for the UI
@@ -108,6 +112,8 @@ class DuckifyEngine:
         self._session_original_mutes: Dict[str, bool] = {}
         self._managed_session_ids: set[str] = set()
         self._process_loopback_meters: Dict[int, ProcessLoopbackMeter] = {}
+        self._monitor_switching_was_enabled = False
+        self._monitor_switching_error: Optional[str] = None
 
     def start(self) -> None:
         """Starts the background audio processing thread."""
@@ -153,10 +159,10 @@ class DuckifyEngine:
     def _run_loop(self) -> None:
         """Main worker loop running on a dedicated COM-initialized thread."""
         comtypes.CoInitialize()
+        cached_sessions: Dict[str, list] = {}
         try:
             last_discovery = 0.0
             last_monitor_check = 0.0
-            cached_sessions: Dict[str, list] = {}
 
             while self._running:
                 now = time.monotonic()
@@ -166,13 +172,19 @@ class DuckifyEngine:
                     last_discovery = now
 
                 if (now - last_monitor_check) >= self.MONITOR_POLL_INTERVAL_SEC:
-                    self._process_monitor_switching()
+                    self._process_monitor_switching(cached_sessions)
                     last_monitor_check = now
 
                 self._tick_audio_envelope(cached_sessions, now)
 
                 time.sleep(self.TICK_INTERVAL_SEC)
         finally:
+            try:
+                self.router.restore_app_outputs(
+                    self._active_audio_processes(cached_sessions)
+                )
+            except AudioRoutingError:
+                logger.exception("Could not restore original per-app audio routes")
             self._restore_all_sessions()
             self._stop_process_loopback_meters()
             comtypes.CoUninitialize()
@@ -374,13 +386,16 @@ class DuckifyEngine:
                     state.is_muted = False
                     state.is_triggering_duck = False
                     state.is_being_ducked = False
+                    state.duck_release_until = 0.0
                     state.status_label = "All Streams Ignored"
                 state.peak_level = peak
 
             if cfg.focus_mode_enabled:
+                for state in self._apps.values():
+                    state.duck_release_until = 0.0
                 self._evaluate_focus_mode(managed_sessions, foreground_app, now)
             else:
-                self._evaluate_priority_ducking(managed_sessions)
+                self._evaluate_priority_ducking(managed_sessions, now)
 
             for app_name, status in discord_meter_status.items():
                 state = self._apps.get(app_name)
@@ -448,7 +463,9 @@ class DuckifyEngine:
                     except Exception:
                         pass
 
-    def _evaluate_priority_ducking(self, grouped_sessions: Dict[str, list]) -> None:
+    def _evaluate_priority_ducking(
+        self, grouped_sessions: Dict[str, list], now: float
+    ) -> None:
         """
         Walks `priority_order` from top (index 0) to bottom.
         - Index 0 can never be ducked.
@@ -457,6 +474,11 @@ class DuckifyEngine:
         """
         cfg = self.config_manager.config
         higher_app_active = False
+
+        for app_name, state in self._apps.items():
+            if not state.is_active or app_name not in grouped_sessions:
+                state.is_being_ducked = False
+                state.duck_release_until = 0.0
 
         for index, raw_name in enumerate(cfg.priority_order):
             app_name = normalize_app_name(raw_name)
@@ -468,16 +490,30 @@ class DuckifyEngine:
             state.focus_peek_cooldown_until = 0.0
             state.is_muted = False
             state.prev_peak_level = state.peak_level
+            was_being_ducked = state.is_being_ducked
+            release_delayed = False
 
             if index == 0:
                 state.target_multiplier = 1.0
                 state.is_being_ducked = False
+                state.duck_release_until = 0.0
             elif higher_app_active:
                 state.target_multiplier = cfg.ducked_volume
                 state.is_being_ducked = True
+                state.duck_release_until = 0.0
             else:
-                state.target_multiplier = 1.0
                 state.is_being_ducked = False
+                if was_being_ducked:
+                    state.duck_release_until = (
+                        now + max(0, cfg.duck_release_delay_ms) / 1000.0
+                    )
+
+                release_delayed = now < state.duck_release_until
+                if release_delayed:
+                    state.target_multiplier = cfg.ducked_volume
+                else:
+                    state.target_multiplier = 1.0
+                    state.duck_release_until = 0.0
 
             if state.peak_level >= cfg.duck_sensitivity:
                 state.is_triggering_duck = True
@@ -493,6 +529,8 @@ class DuckifyEngine:
                 )
             elif state.is_being_ducked:
                 state.status_label = f"Ducked ({int(cfg.ducked_volume * 100)}%)"
+            elif release_delayed:
+                state.status_label = f"Release Delay ({int(cfg.ducked_volume * 100)}%)"
             elif state.is_triggering_duck:
                 state.status_label = "Triggering Duck"
             else:
@@ -574,27 +612,73 @@ class DuckifyEngine:
             state.prev_peak_level = state.peak_level
             state.status_label = "Muted (Unfocused)"
 
-    def _process_monitor_switching(self) -> None:
-        """
-        Routes only the active application on a mapped monitor without modifying
-        the system-wide default playback device.
-        """
+    def _process_monitor_switching(self, grouped_sessions: Dict[str, list]) -> None:
+        """Routes active app processes according to their representative window monitor."""
         cfg = self.config_manager.config
         if not cfg.monitor_switching_enabled or not cfg.monitor_audio_map:
+            if self._monitor_switching_was_enabled:
+                try:
+                    self.router.restore_app_outputs(
+                        self._active_audio_processes(grouped_sessions)
+                    )
+                    self._monitor_switching_was_enabled = False
+                    self._monitor_switching_error = None
+                except AudioRoutingError as exc:
+                    if self._monitor_switching_error != str(exc):
+                        logger.exception("Could not restore original per-app audio routes")
+                    self._monitor_switching_error = str(exc)
             return
 
         raw_placements = get_app_monitor_placements()
         placements = {
-            normalize_app_name(exe): mon_dev for exe, mon_dev in raw_placements.items()
+            normalize_app_name(app_name).lower(): monitor
+            for app_name, monitor in raw_placements.items()
         }
-        raw_fg = get_foreground_app_name()
-        foreground_app = normalize_app_name(raw_fg) if raw_fg else None
 
-        if foreground_app and foreground_app in placements:
-            monitor_dev = placements[foreground_app]
-            target_audio_id = cfg.monitor_audio_map.get(monitor_dev)
-            if target_audio_id:
-                self.router.switch_app_output(foreground_app, target_audio_id)
+        for raw_app_name, sessions in grouped_sessions.items():
+            app_name = normalize_app_name(raw_app_name).lower()
+            monitor_device = placements.get(app_name)
+            if not monitor_device:
+                continue
+
+            target_device_id = cfg.monitor_audio_map.get(monitor_device)
+            for process_name, process_ids in self._active_audio_processes(
+                {app_name: sessions}
+            ).items():
+                for process_id in process_ids:
+                    try:
+                        self._monitor_switching_was_enabled = True
+                        self.router.switch_app_output(
+                            process_name, process_id, target_device_id
+                        )
+                        self._monitor_switching_error = None
+                    except AudioRoutingError as exc:
+                        if self._monitor_switching_error != str(exc):
+                            logger.exception(
+                                "Could not route %s (PID %s) to the audio device for %s",
+                                process_name,
+                                process_id,
+                                monitor_device,
+                            )
+                        self._monitor_switching_error = str(exc)
+
+    @staticmethod
+    def _active_audio_processes(grouped_sessions: Dict[str, list]) -> Dict[str, set[int]]:
+        """Returns active process IDs grouped by executable name."""
+        active_processes: Dict[str, set[int]] = {}
+        for sessions in grouped_sessions.values():
+            for session in sessions:
+                try:
+                    process = session.Process
+                    if process is None:
+                        continue
+                    process_id = int(session.ProcessId)
+                    process_name = str(process.name()).casefold()
+                    if process_id > 0 and process_name:
+                        active_processes.setdefault(process_name, set()).add(process_id)
+                except Exception:
+                    continue
+        return active_processes
 
     def _restore_all_sessions(self) -> None:
         """Restores all active sessions to their original baseline volume on exit."""

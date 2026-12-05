@@ -5,7 +5,9 @@
 from __future__ import annotations
 
 import ctypes
+from contextlib import ExitStack
 from ctypes import wintypes
+import logging
 import os
 import queue
 import subprocess
@@ -17,10 +19,10 @@ import winreg
 
 import customtkinter as ctk
 import pystray
+import pywintypes
 from PIL import Image
 import psutil
 import win32api
-import win32con
 import win32event
 import win32gui
 import win32ui
@@ -29,6 +31,171 @@ from audio_engine import AppAudioState, DuckifyEngine
 from audio_router import AudioOutputDevice, AudioRouter
 from config_manager import ConfigManager, normalize_app_name
 from window_monitor import MonitorInfo, get_connected_monitors
+
+
+class HiFiLamp(Canvas):
+    def __init__(self, parent, bg: str, lit_color: str) -> None:
+        super().__init__(
+            parent,
+            width=16,
+            height=16,
+            bg=bg,
+            bd=0,
+            highlightthickness=0,
+        )
+        self._lit_color = lit_color
+        self._is_lit = False
+        self.set_lit(False)
+
+    def set_lit(self, is_lit: bool) -> None:
+        if self._is_lit == is_lit and self.find_all():
+            return
+        self._is_lit = is_lit
+        self.delete("all")
+        if is_lit:
+            self.create_oval(
+                1,
+                1,
+                15,
+                15,
+                fill=self._lit_color,
+                stipple="gray25",
+                outline="",
+            )
+        self.create_oval(1, 1, 15, 15, fill="#170A1E", outline="#69457A", width=1)
+        self.create_oval(
+            4,
+            4,
+            12,
+            12,
+            fill=self._lit_color if is_lit else "#291435",
+            outline="#D5B1F0" if is_lit else "#170A1E",
+        )
+        self.create_oval(
+            5,
+            5,
+            8,
+            7,
+            fill="#F4E4FF" if is_lit else "#513A5D",
+            outline="",
+        )
+
+
+class HiFiMeter(Canvas):
+    SEGMENT_COUNT = 32
+    BACKGROUND_COLOR = "#100A14"
+
+    def __init__(self, parent, **kwargs) -> None:
+        super().__init__(
+            parent,
+            height=15,
+            background=self.BACKGROUND_COLOR,
+            highlightthickness=1,
+            highlightbackground="#69457A",
+            bd=0,
+            **kwargs,
+        )
+        self._level = 0.0
+        self.bind("<Configure>", self._draw_segments, add="+")
+        self._draw_segments()
+
+    def set(self, value: float) -> None:
+        self._level = min(1.0, max(0.0, float(value)))
+        self._draw_segments()
+
+    def _draw_segments(self, _event=None) -> None:
+        self.delete("all")
+        width = self.winfo_width()
+        height = self.winfo_height()
+        if width <= 2 or height <= 2:
+            return
+
+        gap = 2
+        inset = 3
+        usable_width = width - (2 * inset) - (gap * (self.SEGMENT_COUNT - 1))
+        segment_width = usable_width / self.SEGMENT_COUNT
+        lit_count = round(self._level * self.SEGMENT_COUNT)
+        segment_height = max(3, height - 2 * inset)
+        segments = []
+
+        for index in range(self.SEGMENT_COUNT):
+            ratio = index / self.SEGMENT_COUNT
+            if ratio < 0.72:
+                active, inactive = "#68D89A", "#233B30"
+            elif ratio < 0.9:
+                active, inactive = "#F2C45E", "#493C21"
+            else:
+                active, inactive = "#F16A59", "#492723"
+
+            x0 = inset + index * (segment_width + gap)
+            x1 = x0 + max(1, segment_width)
+            is_lit = index < lit_count
+            highlight = "#C5FFE0" if ratio < 0.72 else "#FFF0C4"
+            if ratio >= 0.9:
+                highlight = "#FFD0C8"
+            segments.append((x0, x1, active, inactive, highlight, is_lit))
+
+        for x0, x1, active, _, _, is_lit in segments:
+            if is_lit:
+                self.create_rectangle(
+                    x0 - 3,
+                    inset - 2,
+                    x1 + 3,
+                    inset + segment_height + 2,
+                    fill=self._glow_color(active, 0.12),
+                    outline="",
+                )
+        for x0, x1, active, _, _, is_lit in segments:
+            if is_lit:
+                self.create_rectangle(
+                    x0 - 2,
+                    inset - 1,
+                    x1 + 2,
+                    inset + segment_height + 1,
+                    fill=self._glow_color(active, 0.26),
+                    outline="",
+                )
+        for x0, x1, active, _, _, is_lit in segments:
+            if is_lit:
+                self.create_rectangle(
+                    x0 - 1,
+                    inset,
+                    x1 + 1,
+                    inset + segment_height,
+                    fill=self._glow_color(active, 0.46),
+                    outline="",
+                )
+
+        for x0, x1, active, inactive, _, is_lit in segments:
+            self.create_rectangle(
+                x0,
+                inset,
+                x1,
+                inset + segment_height,
+                fill=active if is_lit else inactive,
+                outline="",
+            )
+
+        for x0, x1, _, _, highlight, is_lit in segments:
+            if is_lit:
+                self.create_line(
+                    x0 + 1,
+                    inset + 1,
+                    x1 - 1,
+                    inset + 1,
+                    fill=highlight,
+                    width=1,
+                )
+
+    def _glow_color(self, color: str, intensity: float) -> str:
+        return "#" + "".join(
+            f"{round(background + (foreground - background) * intensity):02x}"
+            for background, foreground in zip(
+                (int(self.BACKGROUND_COLOR[i:i + 2], 16) for i in (1, 3, 5)),
+                (int(color[i:i + 2], 16) for i in (1, 3, 5)),
+            )
+        )
+
 
 is_legacy_windows = sys.platform == "win32" and sys.getwindowsversion()[:2] < (10, 0)
 
@@ -101,86 +268,82 @@ def _get_friendly_app_name(app_name: str, exe_path: Optional[str]) -> str:
 def _extract_app_icon_image(exe_path: Optional[str], size: int = 24) -> Optional[ctk.CTkImage]:
     # Extracts the primary icon from the executable path using Win32 APIs and converts it
     # into a customtkinter image of dimensions `(size, size)`. Returns None if unavailable.
-    # This shit does not work, and I can't be bothered to fix it for first beta. 
-    # So, fuck it, music icons. Be happy with that.
 
     if not exe_path or not os.path.isfile(exe_path):
         return None
 
-    large_icons: List[int] = []
-    small_icons: List[int] = []
-
     try:
-        large_icons, small_icons = win32gui.ExtractIconEx(exe_path, 0, 1)
-        hicon = large_icons[0] if large_icons else (small_icons[0] if small_icons else 0)
-        if not hicon:
-            return None
+        with ExitStack() as cleanup:
+            large_icons, small_icons = win32gui.ExtractIconEx(exe_path, 0, 1)
+            for icon in large_icons + small_icons:
+                cleanup.callback(win32gui.DestroyIcon, icon)
 
-        hdc_screen = win32gui.GetDC(0)
-        hdc_mem = win32ui.CreateDCFromHandle(hdc_screen)
-        hbmp = win32ui.CreateBitmap()
-        hbmp.CreateCompatibleBitmap(hdc_mem, size, size)
-        hdc_compat = hdc_mem.CreateCompatibleDC()
-        old_bmp = hdc_compat.SelectObject(hbmp)
+            hicon = large_icons[0] if large_icons else (small_icons[0] if small_icons else 0)
+            if not hicon:
+                return None
 
-        brush = win32gui.CreateSolidBrush(win32api.RGB(43, 43, 43))
-        rect = (0, 0, size, size)
-        win32gui.FillRect(hdc_compat.GetSafeHdc(), rect, brush)
-        win32gui.DeleteObject(brush)
+            icon_info = win32gui.GetIconInfo(hicon)
+            mask_handle, color_handle = icon_info[3], icon_info[4]
+            if mask_handle:
+                cleanup.callback(win32gui.DeleteObject, mask_handle)
+            if color_handle:
+                cleanup.callback(win32gui.DeleteObject, color_handle)
+            if not color_handle:
+                return None
 
-        user32 = ctypes.windll.user32
-        user32.DrawIconEx.argtypes = [
-            wintypes.HDC,
-            ctypes.c_int,
-            ctypes.c_int,
-            wintypes.HICON,
-            ctypes.c_int,
-            ctypes.c_int,
-            wintypes.UINT,
-            wintypes.HBRUSH,
-            wintypes.UINT,
-        ]
-        user32.DrawIconEx.restype = wintypes.BOOL
-        user32.DrawIconEx(
-            hdc_compat.GetSafeHdc(),
-            0,
-            0,
-            hicon,
-            size,
-            size,
-            0,
-            None,
-            win32con.DI_NORMAL,
+            color_bitmap = win32ui.CreateBitmapFromHandle(color_handle)
+            bitmap_info = color_bitmap.GetInfo()
+            width, height = bitmap_info["bmWidth"], bitmap_info["bmHeight"]
+            bits = color_bitmap.GetBitmapBits(True)
+            bits_per_pixel = bitmap_info["bmBitsPixel"]
+
+            if bits_per_pixel == 32:
+                pil_img = Image.frombytes(
+                    "RGBA",
+                    (width, height),
+                    bits,
+                    "raw",
+                    "BGRA",
+                    bitmap_info["bmWidthBytes"],
+                    1,
+                )
+                needs_mask_alpha = pil_img.getchannel("A").getextrema() == (0, 0)
+            elif bits_per_pixel == 24:
+                pil_img = Image.frombytes(
+                    "RGB",
+                    (width, height),
+                    bits,
+                    "raw",
+                    "BGR",
+                    bitmap_info["bmWidthBytes"],
+                    1,
+                ).convert("RGBA")
+                needs_mask_alpha = True
+            else:
+                raise ValueError(f"Unsupported icon color depth: {bits_per_pixel}")
+
+            if needs_mask_alpha and mask_handle:
+                mask_bitmap = win32ui.CreateBitmapFromHandle(mask_handle)
+                mask_info = mask_bitmap.GetInfo()
+                if mask_info["bmWidth"] == width and mask_info["bmHeight"] == height:
+                    mask = Image.frombytes(
+                        "1",
+                        (width, height),
+                        mask_bitmap.GetBitmapBits(True),
+                        "raw",
+                        "1",
+                        mask_info["bmWidthBytes"],
+                        1,
+                    )
+                    alpha = mask.convert("L").point(lambda pixel: 0 if pixel else 255)
+                    pil_img.putalpha(alpha)
+
+            return ctk.CTkImage(light_image=pil_img, dark_image=pil_img, size=(size, size))
+    except (OSError, ValueError, TypeError, RuntimeError, pywintypes.error) as exc:
+        logging.getLogger(__name__).warning(
+            "Could not extract app icon from %s: %s", exe_path, exc
         )
-
-        bmp_info = hbmp.GetInfo()
-        bmp_bytes = hbmp.GetBitmapBits(True)
-        pil_img = Image.frombuffer(
-            "RGB",
-            (bmp_info["bmWidth"], bmp_info["bmHeight"]),
-            bmp_bytes,
-            "raw",
-            "BGRX",
-            0,
-            1,
-        ).convert("RGBA")
-
-        hdc_compat.SelectObject(old_bmp)
-        hdc_compat.DeleteDC()
-        hbmp.DeleteObject()
-        hdc_mem.DeleteDC()
-        win32gui.ReleaseDC(0, hdc_screen)
-
-        return ctk.CTkImage(light_image=pil_img, dark_image=pil_img, size=(size, size))
-    except Exception:
         return None
-    finally:
-        for h in large_icons + small_icons:
-            try:
-                if h:
-                    win32gui.DestroyIcon(h)
-            except Exception:
-                pass
 
 
 class DuckifyApp(ctk.CTk):
@@ -190,7 +353,7 @@ class DuckifyApp(ctk.CTk):
     SLIDE_DURATION_SEC = 0.16   # Duration for swapped row highlight fade, yet another thing that doesn't quite work the way it's meant to.
     METER_ATTACK_SPEED = 22.0   # Fast rise when audio peaks
     METER_DECAY_SPEED = 9.0     # Smooth fall when audio drops
-    SHOW_MONITOR_AUDIO_SWITCHING_UI = False
+    SHOW_MONITOR_AUDIO_SWITCHING_UI = True
     STARTUP_REGISTRY_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run" # Who are you, and what did you do with the registery?
     STARTUP_VALUE_NAME = "Duckify"
     # There are colors. Use gimp or some shit if you're changing.
@@ -208,6 +371,9 @@ class DuckifyApp(ctk.CTk):
     CONTROL_BORDER_COLOR = "#69457A"
     TRACK_COLOR = "#492D52"
     MUTED_TEXT_COLOR = "#C2AFCB"
+    TEXT_COLOR = "#F4EAF7"
+    METER_GREEN = "#68D89A"
+    SURFACE_GLOW_COLOR = "#36203F"
     DEFAULT_ROW_COLOR = ("gray86", "#24132D")
     HIGHLIGHT_ROW_COLOR = ("#F1DFFF", "#52136A")
 
@@ -297,7 +463,7 @@ class DuckifyApp(ctk.CTk):
         background = self.WINDOW_COLOR.lstrip("#")
         red, green, blue = (int(background[i:i + 2], 16) for i in (0, 2, 4))
         caption_color = red | (green << 8) | (blue << 16)
-        text = "#F4EAF7".lstrip("#")
+        text = self.TEXT_COLOR.lstrip("#")
         text_red, text_green, text_blue = (int(text[i:i + 2], 16) for i in (0, 2, 4))
         text_color = text_red | (text_green << 8) | (text_blue << 16)
 
@@ -341,7 +507,7 @@ class DuckifyApp(ctk.CTk):
                 pystray.MenuItem(
                     "Focus Mode",
                     lambda icon, item: self._tray_requests.put("toggle-focus"),
-                    checked=lambda item: self.config_manager.config.focus_mode_enabled,
+                    checked=lambda item: not self.config_manager.config.focus_mode_enabled,
                 ),
                 pystray.Menu.SEPARATOR,
                 pystray.MenuItem(
@@ -455,7 +621,7 @@ class DuckifyApp(ctk.CTk):
 
         header = ctk.CTkFrame(
             self,
-            corner_radius=14,
+            corner_radius=8,
             fg_color=self.PANEL_COLOR,
             border_width=1,
             border_color=self.BORDER_COLOR,
@@ -465,8 +631,9 @@ class DuckifyApp(ctk.CTk):
 
         title_lbl = ctk.CTkLabel(
             header,
-            text="Duckify (Beta)",
-            font=ctk.CTkFont(size=22, weight="bold"),
+            text="DUCKIFY  //  AUDIO CONTROL",
+            font=ctk.CTkFont(family="Bahnschrift", size=20, weight="bold"),
+            text_color=self.TEXT_COLOR,
         )
         title_lbl.grid(row=0, column=0, sticky="w", padx=16, pady=10)
 
@@ -495,11 +662,25 @@ class DuckifyApp(ctk.CTk):
             border_color=self.BORDER_COLOR,
         )
         startup_chk.grid(row=0, column=2, sticky="e", padx=(0, 16), pady=10)
+
+        self.engine_lamp = HiFiLamp(
+            header,
+            bg=self.PANEL_COLOR,
+            lit_color=self.METER_GREEN,
+        )
+        self.engine_lamp.grid(row=0, column=3, padx=(8, 4), pady=10)
+        ctk.CTkLabel(
+            header,
+            text="POWER",
+            font=ctk.CTkFont(family="Bahnschrift", size=10, weight="bold"),
+            text_color=self.MUTED_TEXT_COLOR,
+        ).grid(row=0, column=4, sticky="e", padx=(0, 14), pady=10)
+        self.engine_lamp.set_lit(self.engine._running)
         self._add_header_gradient(header)
 
         left_panel = ctk.CTkFrame(
             self,
-            corner_radius=14,
+            corner_radius=8,
             fg_color=self.PANEL_COLOR,
             border_width=1,
             border_color=self.BORDER_COLOR,
@@ -510,20 +691,21 @@ class DuckifyApp(ctk.CTk):
 
         ctk.CTkLabel(
             left_panel,
-            text="Application Priority Order",
-            font=ctk.CTkFont(size=16, weight="bold"),
+            text="APPLICATION PRIORITY",
+            font=ctk.CTkFont(family="Bahnschrift", size=16, weight="bold"),
+            text_color=self.TEXT_COLOR,
         ).grid(row=0, column=0, sticky="w", padx=14, pady=(12, 2))
 
         ctk.CTkLabel(
             left_panel,
-            text="Top app is never ducked. Higher apps duck lower apps when active.",
+            text="Top app is protected; higher rows duck lower rows.",
             font=ctk.CTkFont(size=12),
             text_color=self.MUTED_TEXT_COLOR,
         ).grid(row=1, column=0, sticky="w", padx=14, pady=(0, 8))
 
         self.app_list_scroll = ctk.CTkScrollableFrame(
             left_panel,
-            corner_radius=11,
+            corner_radius=7,
             fg_color=self.INSET_COLOR,
             border_width=1,
             border_color=self.BORDER_COLOR,
@@ -536,7 +718,7 @@ class DuckifyApp(ctk.CTk):
 
         right_panel = ctk.CTkScrollableFrame(
             self,
-            corner_radius=14,
+            corner_radius=8,
             fg_color=self.PANEL_COLOR,
             border_width=1,
             border_color=self.BORDER_COLOR,
@@ -552,55 +734,105 @@ class DuckifyApp(ctk.CTk):
         if self.SHOW_MONITOR_AUDIO_SWITCHING_UI:
             self._build_monitor_controls(right_panel)
 
-    def _create_glass_card(self, parent: ctk.CTkScrollableFrame) -> ctk.CTkFrame:
-        """Creates a softly outlined raised surface for a settings section."""
-        return ctk.CTkFrame(
+    def _create_glass_card(
+        self, parent: ctk.CTkScrollableFrame, title: str
+    ) -> ctk.CTkFrame:
+        """Creates a raised control panel with a faint purple surface gradient."""
+        card = ctk.CTkFrame(
             parent,
-            corner_radius=12,
+            corner_radius=7,
             fg_color=self.CARD_COLOR,
             border_width=1,
             border_color=self.BORDER_COLOR,
         )
+        card.grid_rowconfigure(0, minsize=36)
+        self._add_surface_gradient(card, title)
+        return card
+
+    def _add_surface_gradient(self, parent: ctk.CTkFrame, title: str) -> None:
+        canvas = Canvas(
+            parent,
+            height=36,
+            bd=0,
+            highlightthickness=0,
+            bg=self.CARD_COLOR,
+        )
+        canvas.place(x=1, y=1, relwidth=1, width=-2, height=36)
+
+        start = tuple(int(self.SURFACE_GLOW_COLOR[i:i + 2], 16) for i in (1, 3, 5))
+        end = tuple(int(self.CARD_COLOR[i:i + 2], 16) for i in (1, 3, 5))
+
+        def draw_gradient(event) -> None:
+            canvas.delete("all")
+            for y in range(max(1, event.height)):
+                amount = y / max(1, event.height - 1)
+                color = "#" + "".join(
+                    f"{round(a + (b - a) * amount):02x}" for a, b in zip(start, end)
+                )
+                canvas.create_rectangle(
+                    0, y, event.width, y + 1, fill=color, outline="", tags="gradient"
+                )
+            canvas.create_text(
+                12,
+                event.height / 2,
+                anchor="w",
+                text=title,
+                font=("Bahnschrift", 15, "bold"),
+                fill=self.TEXT_COLOR,
+                tags="title",
+            )
+
+        canvas.bind("<Configure>", draw_gradient)
 
     def _add_header_gradient(self, parent: ctk.CTkFrame) -> None:
-        # Adds a narrow purple gradient accent that redraws with the header width.
-        canvas = Canvas(parent, height=2, bd=0, highlightthickness=0, bg=self.PANEL_COLOR)
-        canvas.place(relx=0.5, rely=1.0, anchor="s", relwidth=1, width=-28, height=2)
+        # Adds a soft purple bloom beneath the header's brighter accent line.
+        canvas = Canvas(parent, height=6, bd=0, highlightthickness=0, bg=self.PANEL_COLOR)
+        canvas.place(relx=0.5, rely=1.0, anchor="s", relwidth=1, width=-28, height=6)
 
         start = tuple(int(self.GRADIENT_START[i:i + 2], 16) for i in (1, 3, 5))
         end = tuple(int(self.GRADIENT_END[i:i + 2], 16) for i in (1, 3, 5))
 
         def draw_gradient(event) -> None:
             canvas.delete("gradient")
+            panel = tuple(int(self.PANEL_COLOR[i:i + 2], 16) for i in (1, 3, 5))
             segments = max(1, min(event.width, 180))
             for index in range(segments):
                 amount = index / max(1, segments - 1)
-                color = "#" + "".join(
-                    f"{round(a + (b - a) * amount):02x}" for a, b in zip(start, end)
+                tone = tuple(
+                    round(a + (b - a) * amount) for a, b in zip(start, end)
                 )
+                glow = tuple(round(a + (b - a) * 0.16) for a, b in zip(panel, tone))
+                inner = tuple(round(a + (b - a) * 0.38) for a, b in zip(panel, tone))
+                color = "#" + "".join(f"{channel:02x}" for channel in tone)
+                glow_color = "#" + "".join(f"{channel:02x}" for channel in glow)
+                inner_color = "#" + "".join(f"{channel:02x}" for channel in inner)
                 x0 = index * event.width / segments
                 x1 = (index + 1) * event.width / segments + 1
                 canvas.create_rectangle(
-                    x0, 0, x1, event.height, fill=color, outline="", tags="gradient"
+                    x0, 0, x1, event.height, fill=glow_color, outline="", tags="gradient"
+                )
+                canvas.create_rectangle(
+                    x0, 1, x1, event.height - 1, fill=inner_color, outline="", tags="gradient"
+                )
+                canvas.create_rectangle(
+                    x0, 2, x1, event.height - 2, fill=color, outline="", tags="gradient"
                 )
 
         canvas.bind("<Configure>", draw_gradient)
 
     def _build_ducking_controls(self, parent: ctk.CTkScrollableFrame) -> None:
         """Builds sliders for Duck Time, Ducked Volume, and Duck Sensitivity."""
-        card = self._create_glass_card(parent)
+        card = self._create_glass_card(parent, "DUCKING / ENVELOPE")
         card.grid(row=0, column=0, sticky="ew", padx=6, pady=(6, 10))
         card.grid_columnconfigure(0, weight=1)
 
-        ctk.CTkLabel(
-            card,
-            text="Ducking Envelope & Sensitivity",
-            font=ctk.CTkFont(size=15, weight="bold"),
-        ).grid(row=0, column=0, sticky="w", padx=12, pady=(10, 6))
-
         cfg = self.config_manager.config
 
-        self.duck_time_lbl = ctk.CTkLabel(card, text=f"Duck Time (Attack): {cfg.duck_time_ms} ms")
+        self.duck_time_lbl = ctk.CTkLabel(
+            card,
+            text=f"Duck Time (Attack): {cfg.duck_time_ms} ms",
+            text_color=self.TEXT_COLOR,
+        )
         self.duck_time_lbl.grid(row=1, column=0, sticky="w", padx=12)
 
         self.duck_time_slider = ctk.CTkSlider(
@@ -610,15 +842,42 @@ class DuckifyApp(ctk.CTk):
             number_of_steps=148,
             command=self._on_duck_time_changed,
             progress_color=self.ACCENT_COLOR,
-            button_color=self.ACCENT_COLOR,
-            button_hover_color=self.ACCENT_HOVER_COLOR,
+            button_color="#C8CBC3",
+            button_hover_color="#EFE4CA",
             fg_color=self.TRACK_COLOR,
         )
         self.duck_time_slider.set(cfg.duck_time_ms)
         self.duck_time_slider.grid(row=2, column=0, sticky="ew", padx=12, pady=(2, 10))
 
-        self.ducked_vol_lbl = ctk.CTkLabel(card, text=f"Ducked Volume Floor: {int(cfg.ducked_volume * 100)}%")
-        self.ducked_vol_lbl.grid(row=3, column=0, sticky="w", padx=12)
+        self.duck_release_delay_lbl = ctk.CTkLabel(
+            card,
+            text=f"Fade-Back Delay: {cfg.duck_release_delay_ms} ms",
+            text_color=self.TEXT_COLOR,
+        )
+        self.duck_release_delay_lbl.grid(row=3, column=0, sticky="w", padx=12)
+
+        self.duck_release_delay_slider = ctk.CTkSlider(
+            card,
+            from_=0,
+            to=5000,
+            number_of_steps=100,
+            command=self._on_duck_release_delay_changed,
+            progress_color=self.ACCENT_COLOR,
+            button_color="#C8CBC3",
+            button_hover_color="#EFE4CA",
+            fg_color=self.TRACK_COLOR,
+        )
+        self.duck_release_delay_slider.set(cfg.duck_release_delay_ms)
+        self.duck_release_delay_slider.grid(
+            row=4, column=0, sticky="ew", padx=12, pady=(2, 10)
+        )
+
+        self.ducked_vol_lbl = ctk.CTkLabel(
+            card,
+            text=f"Ducked Volume Floor: {int(cfg.ducked_volume * 100)}%",
+            text_color=self.TEXT_COLOR,
+        )
+        self.ducked_vol_lbl.grid(row=5, column=0, sticky="w", padx=12)
 
         self.ducked_vol_slider = ctk.CTkSlider(
             card,
@@ -627,17 +886,19 @@ class DuckifyApp(ctk.CTk):
             number_of_steps=90,
             command=self._on_ducked_vol_changed,
             progress_color=self.ACCENT_COLOR,
-            button_color=self.ACCENT_COLOR,
-            button_hover_color=self.ACCENT_HOVER_COLOR,
+            button_color="#C8CBC3",
+            button_hover_color="#EFE4CA",
             fg_color=self.TRACK_COLOR,
         )
         self.ducked_vol_slider.set(cfg.ducked_volume)
-        self.ducked_vol_slider.grid(row=4, column=0, sticky="ew", padx=12, pady=(2, 10))
+        self.ducked_vol_slider.grid(row=6, column=0, sticky="ew", padx=12, pady=(2, 10))
 
         self.sensitivity_lbl = ctk.CTkLabel(
-            card, text=f"Duck Sensitivity Threshold: {int(cfg.duck_sensitivity * 100)}%"
+            card,
+            text=f"Duck Sensitivity Threshold: {int(cfg.duck_sensitivity * 100)}%",
+            text_color=self.TEXT_COLOR,
         )
-        self.sensitivity_lbl.grid(row=5, column=0, sticky="w", padx=12)
+        self.sensitivity_lbl.grid(row=7, column=0, sticky="w", padx=12)
 
         self.sensitivity_slider = ctk.CTkSlider(
             card,
@@ -646,26 +907,20 @@ class DuckifyApp(ctk.CTk):
             number_of_steps=99,
             command=self._on_sensitivity_changed,
             progress_color=self.ACCENT_COLOR,
-            button_color=self.ACCENT_COLOR,
-            button_hover_color=self.ACCENT_HOVER_COLOR,
+            button_color="#C8CBC3",
+            button_hover_color="#EFE4CA",
             fg_color=self.TRACK_COLOR,
         )
         self.sensitivity_slider.set(cfg.duck_sensitivity)
-        self.sensitivity_slider.grid(row=6, column=0, sticky="ew", padx=12, pady=(2, 12))
+        self.sensitivity_slider.grid(row=8, column=0, sticky="ew", padx=12, pady=(2, 12))
 
     def _build_focus_mode_controls(self, parent: ctk.CTkScrollableFrame) -> None:
         """Builds Focus Mode toggle and notification peek controls."""
-        card = self._create_glass_card(parent)
+        card = self._create_glass_card(parent, "FOCUS MODE")
         card.grid(row=1, column=0, sticky="ew", padx=6, pady=(0, 10))
         card.grid_columnconfigure(0, weight=1)
 
         cfg = self.config_manager.config
-
-        ctk.CTkLabel(
-            card,
-            text="Focus Mode",
-            font=ctk.CTkFont(size=15, weight="bold"),
-        ).grid(row=0, column=0, sticky="w", padx=12, pady=(10, 4))
 
         self.focus_mode_var = ctk.BooleanVar(value=cfg.focus_mode_enabled)
         focus_switch = ctk.CTkSwitch(
@@ -675,13 +930,15 @@ class DuckifyApp(ctk.CTk):
             command=self._on_focus_mode_toggled,
             progress_color=self.ACCENT_COLOR,
             fg_color=self.TRACK_COLOR,
-            button_color="#D8C1E1",
+            button_color="#C8CBC3",
             button_hover_color=self.ACCENT_HOVER_COLOR,
         )
         focus_switch.grid(row=1, column=0, sticky="w", padx=12, pady=(4, 8))
 
         self.peek_dur_lbl = ctk.CTkLabel(
-            card, text=f"Notification Peek Duration: {cfg.focus_peek_duration_sec:.1f} s"
+            card,
+            text=f"Notification Peek Duration: {cfg.focus_peek_duration_sec:.1f} s",
+            text_color=self.TEXT_COLOR,
         )
         self.peek_dur_lbl.grid(row=2, column=0, sticky="w", padx=12)
 
@@ -692,8 +949,8 @@ class DuckifyApp(ctk.CTk):
             number_of_steps=18,
             command=self._on_peek_duration_changed,
             progress_color=self.ACCENT_COLOR,
-            button_color=self.ACCENT_COLOR,
-            button_hover_color=self.ACCENT_HOVER_COLOR,
+            button_color="#C8CBC3",
+            button_hover_color="#EFE4CA",
             fg_color=self.TRACK_COLOR,
         )
         self.peek_dur_slider.set(cfg.focus_peek_duration_sec)
@@ -701,17 +958,11 @@ class DuckifyApp(ctk.CTk):
 
     def _build_monitor_controls(self, parent: ctk.CTkScrollableFrame) -> None:
         """Builds Automatic Audio Switching controls per attached display monitor."""
-        card = self._create_glass_card(parent)
+        card = self._create_glass_card(parent, "MONITOR AUDIO ROUTING")
         card.grid(row=2, column=0, sticky="ew", padx=6, pady=(0, 6))
         card.grid_columnconfigure(0, weight=1)
 
         cfg = self.config_manager.config
-
-        ctk.CTkLabel(
-            card,
-            text="Monitor Audio Switching",
-            font=ctk.CTkFont(size=15, weight="bold"),
-        ).grid(row=0, column=0, sticky="w", padx=12, pady=(10, 4))
 
         self.monitor_switch_var = ctk.BooleanVar(value=cfg.monitor_switching_enabled)
         mon_switch = ctk.CTkSwitch(
@@ -721,7 +972,7 @@ class DuckifyApp(ctk.CTk):
             command=self._on_monitor_switching_toggled,
             progress_color=self.ACCENT_COLOR,
             fg_color=self.TRACK_COLOR,
-            button_color="#D8C1E1",
+            button_color="#C8CBC3",
             button_hover_color=self.ACCENT_HOVER_COLOR,
         )
         mon_switch.grid(row=1, column=0, sticky="w", padx=12, pady=(4, 8))
@@ -732,7 +983,7 @@ class DuckifyApp(ctk.CTk):
             row_frame = ctk.CTkFrame(
                 card,
                 fg_color=self.INSET_COLOR,
-                corner_radius=8,
+                corner_radius=5,
             )
             row_frame.grid(row=idx, column=0, sticky="ew", padx=12, pady=4)
             row_frame.grid_columnconfigure(0, weight=1)
@@ -741,6 +992,7 @@ class DuckifyApp(ctk.CTk):
                 row_frame,
                 text=mon.friendly_name,
                 font=ctk.CTkFont(size=12),
+                text_color=self.TEXT_COLOR,
             ).grid(row=0, column=0, sticky="w", padx=10, pady=(7, 0))
 
             saved_dev_id = cfg.monitor_audio_map.get(mon.device_name)
@@ -755,9 +1007,9 @@ class DuckifyApp(ctk.CTk):
                 button_hover_color=self.ACCENT_HOVER_COLOR,
                 dropdown_fg_color=self.CARD_COLOR,
                 dropdown_hover_color=self.CONTROL_HOVER_COLOR,
-                dropdown_text_color="#F4EAF7",
-                text_color="#F4EAF7",
-                corner_radius=8,
+                dropdown_text_color=self.TEXT_COLOR,
+                text_color=self.TEXT_COLOR,
+                corner_radius=4,
             )
             dropdown.set(initial_choice)
             dropdown.grid(row=1, column=0, sticky="ew", padx=8, pady=(2, 8))
@@ -767,6 +1019,7 @@ class DuckifyApp(ctk.CTk):
         if self._process_tray_requests():
             return
         self._process_activation_event()
+        self.engine_lamp.set_lit(self.engine._running)
 
         now = time.perf_counter()
         dt = min(0.05, max(0.001, now - self._last_frame_time))
@@ -806,7 +1059,18 @@ class DuckifyApp(ctk.CTk):
 
             if widgets["last_status"] != state.status_label:
                 widgets["last_status"] = state.status_label
-                widgets["status"].configure(text=state.status_label)
+                if state.status_label.startswith("Muted"):
+                    status_color = "#E97563"
+                elif state.status_label.startswith(("Ducked", "Triggering")):
+                    status_color = self.ACCENT_COLOR
+                elif state.status_label == "Offline":
+                    status_color = self.MUTED_TEXT_COLOR
+                else:
+                    status_color = self.METER_GREEN
+                widgets["status"].configure(
+                    text=state.status_label,
+                    text_color=status_color,
+                )
 
             up_state = "normal" if index > 0 else "disabled"
             down_state = "normal" if index < len(snapshot) - 1 else "disabled"
@@ -826,7 +1090,7 @@ class DuckifyApp(ctk.CTk):
 
         row = ctk.CTkFrame(
             self.app_list_scroll,
-            corner_radius=10,
+            corner_radius=6,
             fg_color=self.DEFAULT_ROW_COLOR,
             border_width=1,
             border_color=self.BORDER_COLOR,
@@ -846,7 +1110,7 @@ class DuckifyApp(ctk.CTk):
             hover_color=self.CONTROL_HOVER_COLOR,
             border_width=1,
             border_color=self.CONTROL_BORDER_COLOR,
-            corner_radius=8,
+            corner_radius=4,
         )
         up_btn.grid(row=0, column=0, padx=(0, 3))
 
@@ -860,7 +1124,7 @@ class DuckifyApp(ctk.CTk):
             hover_color=self.CONTROL_HOVER_COLOR,
             border_width=1,
             border_color=self.CONTROL_BORDER_COLOR,
-            corner_radius=8,
+            corner_radius=4,
         )
         down_btn.grid(row=0, column=1)
 
@@ -890,8 +1154,9 @@ class DuckifyApp(ctk.CTk):
         name_lbl = ctk.CTkLabel(
             title_row,
             text=display_text,
-            font=ctk.CTkFont(size=13, weight="bold"),
+            font=ctk.CTkFont(family="Bahnschrift", size=13, weight="bold"),
             anchor="w",
+            text_color=self.TEXT_COLOR,
         )
         name_lbl.grid(row=0, column=1, sticky="w")
 
@@ -905,7 +1170,7 @@ class DuckifyApp(ctk.CTk):
             hover_color=self.CONTROL_HOVER_COLOR,
             border_width=1,
             border_color=self.CONTROL_BORDER_COLOR,
-            corner_radius=7,
+            corner_radius=4,
             font=ctk.CTkFont(size=10),
         )
         streams_btn.grid(row=0, column=2, padx=(6, 0))
@@ -914,18 +1179,12 @@ class DuckifyApp(ctk.CTk):
             info_box,
             text="",
             font=ctk.CTkFont(size=11),
-            text_color=self.MUTED_TEXT_COLOR,
+            text_color=self.METER_GREEN,
             anchor="e",
         )
         status_lbl.grid(row=0, column=1, sticky="e", padx=(6, 0))
 
-        meter = ctk.CTkProgressBar(
-            info_box,
-            height=6,
-            fg_color=self.TRACK_COLOR,
-            progress_color=self.ACCENT_COLOR,
-            corner_radius=4,
-        )
+        meter = HiFiMeter(info_box)
         meter.set(0.0)
         meter.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(4, 0))
 
@@ -1013,7 +1272,7 @@ class DuckifyApp(ctk.CTk):
 
             ignored_ids = set(self.config_manager.config.ignored_audio_streams)
             for row, stream in enumerate(state.streams):
-                row_frame = ctk.CTkFrame(stream_list, fg_color=self.PANEL_COLOR, corner_radius=8)
+                row_frame = ctk.CTkFrame(stream_list, fg_color=self.PANEL_COLOR, corner_radius=5)
                 row_frame.grid(row=row, column=0, sticky="ew", padx=4, pady=4)
                 row_frame.grid_columnconfigure(0, weight=1)
 
@@ -1155,6 +1414,12 @@ class DuckifyApp(ctk.CTk):
         self.config_manager.save()
         self.duck_time_lbl.configure(text=f"Duck Time (Attack): {ms} ms")
 
+    def _on_duck_release_delay_changed(self, val: float) -> None:
+        ms = int(round(val))
+        self.config_manager.config.duck_release_delay_ms = ms
+        self.config_manager.save()
+        self.duck_release_delay_lbl.configure(text=f"Fade-Back Delay: {ms} ms")
+
     def _on_ducked_vol_changed(self, val: float) -> None:
         ratio = round(float(val), 2)
         self.config_manager.config.ducked_volume = ratio
@@ -1178,9 +1443,6 @@ class DuckifyApp(ctk.CTk):
         self.peek_dur_lbl.configure(text=f"Notification Peek Duration: {sec:.1f} s")
 
 
-    # This is unused code, it's will be used. But now, it's kinda broken.
-    # You can enable it by setting `SHOW_MONITOR_AUDIO_SWITCHING_UI` to True, but it doesn't work properly.
-    # it doesn't show the audio devices.
     def _on_monitor_switching_toggled(self) -> None:
         enabled = self.monitor_switch_var.get()
         self.config_manager.config.monitor_switching_enabled = enabled
@@ -1192,10 +1454,11 @@ class DuckifyApp(ctk.CTk):
             messagebox.showinfo(
                 title="Notice about Monitor Audio Switching",
                 message=(
-                    "Duckify will now switch audio outputs when windows move between monitors.\n\n"
-                    "Make sure to select the audio devices for BOTH monitors, otherwise it won't switch back automatically.\n"
-                    "Applications with multiple windows or streams will switch for the entire app, not just one window, "
-                    "due to how Windows handles per-app audio routing."
+                    "Duckify will now select an audio output based on each app's window monitor. "
+                    "For an app with multiple windows, it uses the foreground window when focused, otherwise "
+                    "the largest visible window.\n\n"
+                    "Windows routes audio per application/process, so separate windows of the same app cannot use "
+                    "different outputs. Some apps may need their audio stream restarted before a route change takes effect."
                 ),
             )
 

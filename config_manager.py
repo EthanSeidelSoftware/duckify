@@ -50,6 +50,7 @@ class DuckifyConfig:
     # Core ducking envelope parameters
     duck_time_ms: int = 180              # Attack ramp duration (ms) to reach ducked volume
     release_time_ms: int = 400           # Release ramp duration (ms) back to baseline volume
+    duck_release_delay_ms: int = 0        # Hold time before ramping back to baseline
     ducked_volume: float = 0.25          # Lowest volume multiplier (0.0 to 1.0) when ducked
     duck_sensitivity: float = 0.03       # Peak amplitude threshold (0.0 to 1.0) to trigger ducking
 
@@ -100,6 +101,7 @@ class ConfigManager:
                 self.config = DuckifyConfig(
                     duck_time_ms=int(raw.get("duck_time_ms", 180)),
                     release_time_ms=int(raw.get("release_time_ms", 400)),
+                    duck_release_delay_ms=int(raw.get("duck_release_delay_ms", 0)),
                     ducked_volume=float(raw.get("ducked_volume", 0.25)),
                     duck_sensitivity=float(raw.get("duck_sensitivity", 0.03)),
                     priority_order=priority_order,

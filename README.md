@@ -8,10 +8,12 @@ Duckify provides several features for audio
 - **Priority-Based Audio Ducking:** based on a priority, higher apps duck apps below them,
 meaning top apps do not get ducked.
 - **Customizable Ducking Time:** the time in milliseconds to fade the volume of the application.
+- **Fade-Back Delay:** hold ducked apps at the reduced volume for a configurable interval before they fade back.
 - **Focus Mode:** mute applications that are not the focused window.
-
-# features I plan to add
-- Automatically switch the audio device of an application based on what monitor the window is on
+- **Monitor-based audio routing:** choose an output device based on the monitor containing each app's window.
+  Windows routes audio per application/process, so separate windows of the same app cannot use different outputs.
+  Duckify uses the app's foreground window when focused, otherwise its largest visible window. Some apps may need
+  their audio stream restarted before a route change takes effect.
 
 # Running and Building
 The current version of the code is designed for Windows only. There are plans to support cross-platform
@@ -25,6 +27,10 @@ The application is built using pyinstaller.
 ```
 pyinstaller --clean main.spec
 ```
+
+# Use of AI Disclosure
+The use of GitHub Copilot was used to "vibe-code" the visual style, fix bugs, and help develop logic.
+Although, human written code was also made for this project.
 
 # Hi there.
 You made it to the bottom of the readme file, it felt too empty to put nothing here, 
