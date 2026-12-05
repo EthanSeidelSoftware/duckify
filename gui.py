@@ -30,6 +30,12 @@ from audio_router import AudioOutputDevice, AudioRouter
 from config_manager import ConfigManager, normalize_app_name
 from window_monitor import MonitorInfo, get_connected_monitors
 
+is_legacy_windows = sys.platform == "win32" and sys.getwindowsversion()[:2] < (10, 0)
+
+if is_legacy_windows:
+    messagebox.showwarning(
+        title="Woah, old timer!",
+        message="The operating system (Windows 7 or 8/8.1) your computer is running may not be fully supported, or may stop working in the future.")
 
 def _find_executable_path(app_name: str) -> Optional[str]:
     # Finds a full path on disk for `app_name` using running processes or PATH.
@@ -246,6 +252,7 @@ class DuckifyApp(ctk.CTk):
         self._app_meta_cache: Dict[str, Tuple[str, Optional[ctk.CTkImage]]] = {}
 
         self._row_widgets: Dict[str, dict] = {}
+        self._stream_windows: Dict[str, ctk.CTkToplevel] = {}
         self._slide_anims: Dict[str, dict] = {}
         self._latest_peaks: Dict[str, float] = {}
         self._last_rendered_order: List[str] = []
@@ -784,6 +791,7 @@ class DuckifyApp(ctk.CTk):
             if not widgets:
                 continue
 
+            widgets["streams_btn"].configure(text=f"Streams ({len(state.streams)})")
             target_val = self._latest_peaks.get(canonical, 0.0)
             current_val = widgets["smoothed_meter"]
             speed = self.METER_ATTACK_SPEED if target_val > current_val else self.METER_DECAY_SPEED
@@ -887,6 +895,21 @@ class DuckifyApp(ctk.CTk):
         )
         name_lbl.grid(row=0, column=1, sticky="w")
 
+        streams_btn = ctk.CTkButton(
+            title_row,
+            text="Streams (0)",
+            width=88,
+            height=22,
+            command=lambda name=canonical: self._open_streams_window(name),
+            fg_color=self.CONTROL_COLOR,
+            hover_color=self.CONTROL_HOVER_COLOR,
+            border_width=1,
+            border_color=self.CONTROL_BORDER_COLOR,
+            corner_radius=7,
+            font=ctk.CTkFont(size=10),
+        )
+        streams_btn.grid(row=0, column=2, padx=(6, 0))
+
         status_lbl = ctk.CTkLabel(
             info_box,
             text="",
@@ -930,12 +953,109 @@ class DuckifyApp(ctk.CTk):
             "down_btn": down_btn,
             "status": status_lbl,
             "meter": meter,
+            "streams_btn": streams_btn,
             "smoothed_meter": 0.0,
             "last_status": "",
             "last_up_state": "",
             "last_down_state": "",
             "exempt_var": exempt_var,
         }
+
+    def _open_streams_window(self, app_name: str) -> None:
+        """Displays live Windows sessions for an app and lets users exclude streams."""
+        canonical = normalize_app_name(app_name)
+        existing = self._stream_windows.get(canonical)
+        if existing and existing.winfo_exists():
+            existing.lift()
+            existing.focus_force()
+            return
+
+        window = ctk.CTkToplevel(self)
+        self._stream_windows[canonical] = window
+        window.title(f"{canonical} audio streams")
+        window.geometry("520x360")
+        window.minsize(420, 260)
+        window.transient(self)
+        window.grid_columnconfigure(0, weight=1)
+        window.grid_rowconfigure(1, weight=1)
+
+        heading = ctk.CTkLabel(
+            window,
+            text="Ignore a stream to exclude it from metering, ducking, and volume control.",
+            anchor="w",
+            wraplength=480,
+        )
+        heading.grid(row=0, column=0, sticky="ew", padx=14, pady=(14, 8))
+
+        stream_list = ctk.CTkScrollableFrame(window, fg_color="transparent")
+        stream_list.grid(row=1, column=0, sticky="nsew", padx=8, pady=4)
+        stream_list.grid_columnconfigure(0, weight=1)
+
+        def refresh_streams() -> None:
+            for child in stream_list.winfo_children():
+                child.destroy()
+
+            state = next(
+                (
+                    item
+                    for item in self.engine.get_snapshot()
+                    if normalize_app_name(item.app_name) == canonical
+                ),
+                None,
+            )
+            if not state or not state.streams:
+                ctk.CTkLabel(
+                    stream_list,
+                    text="No active audio streams. Try refreshing after audio starts.",
+                    anchor="w",
+                ).grid(row=0, column=0, sticky="ew", padx=8, pady=8)
+                return
+
+            ignored_ids = set(self.config_manager.config.ignored_audio_streams)
+            for row, stream in enumerate(state.streams):
+                row_frame = ctk.CTkFrame(stream_list, fg_color=self.PANEL_COLOR, corner_radius=8)
+                row_frame.grid(row=row, column=0, sticky="ew", padx=4, pady=4)
+                row_frame.grid_columnconfigure(0, weight=1)
+
+                id_hint = stream.stream_id[-18:] if len(stream.stream_id) > 18 else stream.stream_id
+                peak_label = f"{stream.label}  |  peak {stream.peak_level:.3f}  |  ID …{id_hint}"
+                ctk.CTkLabel(
+                    row_frame,
+                    text=peak_label,
+                    anchor="w",
+                    font=ctk.CTkFont(size=11),
+                ).grid(row=0, column=0, sticky="ew", padx=8, pady=7)
+
+                ignored_var = ctk.BooleanVar(value=stream.stream_id in ignored_ids)
+                ctk.CTkCheckBox(
+                    row_frame,
+                    text="Ignore completely",
+                    variable=ignored_var,
+                    command=lambda stream_id=stream.stream_id, var=ignored_var: (
+                        self.config_manager.set_audio_stream_ignored(stream_id, var.get())
+                    ),
+                    fg_color=self.ACCENT_COLOR,
+                    hover_color=self.ACCENT_HOVER_COLOR,
+                    checkmark_color=self.WINDOW_COLOR,
+                    border_color=self.BORDER_COLOR,
+                    font=ctk.CTkFont(size=11),
+                ).grid(row=1, column=0, sticky="w", padx=8, pady=(0, 7))
+
+        refresh_btn = ctk.CTkButton(
+            window,
+            text="Refresh streams",
+            command=refresh_streams,
+            fg_color=self.CONTROL_COLOR,
+            hover_color=self.CONTROL_HOVER_COLOR,
+        )
+        refresh_btn.grid(row=2, column=0, sticky="e", padx=14, pady=(6, 12))
+
+        def close_window() -> None:
+            self._stream_windows.pop(canonical, None)
+            window.destroy()
+
+        window.protocol("WM_DELETE_WINDOW", close_window)
+        refresh_streams()
 
     def _sync_app_rows(self, snapshot: List[AppAudioState]) -> None:
         """Creates missing rows, hides removed ones, and grids active rows."""
