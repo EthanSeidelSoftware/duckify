@@ -109,8 +109,10 @@ class DuckifyEngine:
         self._thread: Optional[threading.Thread] = None
         self._own_pid = os.getpid()
         self._session_original_volumes: Dict[str, float] = {}
+        self._session_last_applied_volumes: Dict[str, float] = {}
         self._session_original_mutes: Dict[str, bool] = {}
         self._managed_session_ids: set[str] = set()
+        self._pending_app_volumes: Dict[str, float] = {}
         self._process_loopback_meters: Dict[int, ProcessLoopbackMeter] = {}
         self._monitor_switching_was_enabled = False
         self._monitor_switching_error: Optional[str] = None
@@ -231,10 +233,14 @@ class DuckifyEngine:
 
             for app_name, app_sessions in grouped.items():
                 self.config_manager.ensure_app_registered(app_name)
+                first_runtime_id = self._runtime_session_id(app_sessions[0])
+                is_new_app_session = first_runtime_id not in self._session_original_volumes
 
                 for session, _stream_id, runtime_id, _label, _legacy_id in self._stream_identities(app_sessions):
                     if runtime_id not in self._session_original_volumes:
-                        self._session_original_volumes[runtime_id] = self._read_session_volume(session)
+                        initial_volume = self._read_session_volume(session)
+                        self._session_original_volumes[runtime_id] = initial_volume
+                        self._session_last_applied_volumes[runtime_id] = initial_volume
                         self._session_original_mutes[runtime_id] = self._read_session_mute(session)
 
                 if app_name not in self._apps:
@@ -245,9 +251,22 @@ class DuckifyEngine:
                         baseline_volume=initial_vol,
                     )
                 else:
-                    self._apps[app_name].is_active = True
+                    state = self._apps[app_name]
+                    if is_new_app_session:
+                        state.baseline_volume = self._read_session_volume(app_sessions[0])
+                    state.is_active = True
 
         return grouped
+
+    def set_app_volume(self, app_name: str, volume: float) -> None:
+        """Sets the app's un-ducked volume baseline from the UI."""
+        canonical = normalize_app_name(app_name)
+        ratio = max(0.0, min(1.0, float(volume)))
+        with self._lock:
+            state = self._apps.get(canonical)
+            if state:
+                state.baseline_volume = ratio
+                self._pending_app_volumes[canonical] = ratio
 
     def _sync_discord_loopback_meters(self, grouped_sessions: Dict[str, list]) -> None:
         discord_sessions = next(
@@ -407,14 +426,30 @@ class DuckifyEngine:
                 if not state:
                     continue
 
-                if (
-                    not state.is_muted
-                    and abs(state.current_multiplier - 1.0) < 0.01
-                    and abs(state.target_multiplier - 1.0) < 0.01
-                ):
-                    actual_vol = self._read_session_volume(sessions[0])
-                    if abs(actual_vol - state.baseline_volume) > 0.02:
-                        state.baseline_volume = actual_vol
+                pending_volume = self._pending_app_volumes.pop(app_name, None)
+                session_controls = {}
+                external_volume = pending_volume
+                for session in sessions:
+                    try:
+                        runtime_id = self._runtime_session_id(session)
+                        vol_ctl = session._ctl.QueryInterface(ISimpleAudioVolume)
+                        actual_volume = float(vol_ctl.GetMasterVolume())
+                        session_controls[runtime_id] = vol_ctl
+                        last_applied = self._session_last_applied_volumes.get(runtime_id)
+                        if (
+                            external_volume is None
+                            and last_applied is not None
+                            and abs(actual_volume - last_applied) > 0.02
+                        ):
+                            external_volume = actual_volume
+                    except Exception:
+                        continue
+
+                if external_volume is not None:
+                    state.baseline_volume = external_volume
+                    for session in sessions:
+                        runtime_id = self._runtime_session_id(session)
+                        self._session_original_volumes[runtime_id] = external_volume
 
                 if cfg.focus_mode_enabled:
                     ramp_ms = max(1, cfg.focus_fade_ms)
@@ -437,16 +472,10 @@ class DuckifyEngine:
 
                 for session in sessions:
                     try:
-                        vol_ctl = session._ctl.QueryInterface(ISimpleAudioVolume)
                         runtime_id = self._runtime_session_id(session)
-                        if (
-                            not state.is_muted
-                            and abs(state.current_multiplier - 1.0) < 0.01
-                            and abs(state.target_multiplier - 1.0) < 0.01
-                        ):
-                            self._session_original_volumes[runtime_id] = float(
-                                vol_ctl.GetMasterVolume()
-                            )
+                        vol_ctl = session_controls.get(runtime_id)
+                        if vol_ctl is None:
+                            continue
                         session_baseline = self._session_original_volumes.get(
                             runtime_id,
                             state.baseline_volume,
@@ -460,6 +489,7 @@ class DuckifyEngine:
                             vol_ctl.SetMute(should_mute, None)
                         if abs(float(vol_ctl.GetMasterVolume()) - desired_volume) > 0.005:
                             vol_ctl.SetMasterVolume(desired_volume, None)
+                        self._session_last_applied_volumes[runtime_id] = desired_volume
                     except Exception:
                         pass
 

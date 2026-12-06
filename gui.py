@@ -1072,6 +1072,17 @@ class DuckifyApp(ctk.CTk):
                     text_color=status_color,
                 )
 
+            volume_percent = int(round(state.baseline_volume * 100))
+            if widgets["last_volume_percent"] != volume_percent:
+                widgets["last_volume_percent"] = volume_percent
+                widgets["volume_slider"].set(state.baseline_volume)
+                widgets["volume_value"].configure(text=f"{volume_percent}%")
+
+            volume_state = "normal" if state.is_active else "disabled"
+            if widgets["last_volume_state"] != volume_state:
+                widgets["last_volume_state"] = volume_state
+                widgets["volume_slider"].configure(state=volume_state)
+
             up_state = "normal" if index > 0 else "disabled"
             down_state = "normal" if index < len(snapshot) - 1 else "disabled"
             if widgets["last_up_state"] != up_state:
@@ -1188,6 +1199,40 @@ class DuckifyApp(ctk.CTk):
         meter.set(0.0)
         meter.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(4, 0))
 
+        volume_label = ctk.CTkLabel(
+            info_box,
+            text="Volume",
+            font=ctk.CTkFont(size=10),
+            text_color=self.MUTED_TEXT_COLOR,
+            anchor="w",
+        )
+        volume_label.grid(row=2, column=0, sticky="w", pady=(2, 0))
+
+        volume_value = ctk.CTkLabel(
+            info_box,
+            text="100%",
+            font=ctk.CTkFont(size=10),
+            text_color=self.TEXT_COLOR,
+            anchor="e",
+        )
+        volume_value.grid(row=2, column=1, sticky="e", pady=(2, 0))
+
+        volume_slider = ctk.CTkSlider(
+            info_box,
+            from_=0.0,
+            to=1.0,
+            number_of_steps=100,
+            command=lambda value, name=canonical: self.engine.set_app_volume(
+                name, float(value)
+            ),
+            fg_color=self.CONTROL_COLOR,
+            progress_color=self.ACCENT_COLOR,
+            button_color=self.ACCENT_COLOR,
+            button_hover_color=self.ACCENT_HOVER_COLOR,
+        )
+        volume_slider.set(1.0)
+        volume_slider.grid(row=3, column=0, columnspan=2, sticky="ew", pady=(0, 2))
+
         exempt_var = ctk.BooleanVar(value=is_exempt)
         exempt_chk = ctk.CTkCheckBox(
             row,
@@ -1213,10 +1258,14 @@ class DuckifyApp(ctk.CTk):
             "status": status_lbl,
             "meter": meter,
             "streams_btn": streams_btn,
+            "volume_slider": volume_slider,
+            "volume_value": volume_value,
             "smoothed_meter": 0.0,
             "last_status": "",
             "last_up_state": "",
             "last_down_state": "",
+            "last_volume_percent": 100,
+            "last_volume_state": "",
             "exempt_var": exempt_var,
         }
 

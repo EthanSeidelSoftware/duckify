@@ -7,6 +7,9 @@ An audio application, with the primary purpose of automatically ducking applicat
 Duckify provides several features for audio
 - **Priority-Based Audio Ducking:** based on a priority, higher apps duck apps below them,
 meaning top apps do not get ducked.
+- **Per-App Volume Control:** adjust each app's un-ducked volume in Duckify; changes made in
+  the Windows volume mixer are reflected in the app's slider, and ducking always restores to
+  the tracked volume baseline.
 - **Customizable Ducking Time:** the time in milliseconds to fade the volume of the application.
 - **Fade-Back Delay:** hold ducked apps at the reduced volume for a configurable interval before they fade back.
 - **Focus Mode:** mute applications that are not the focused window.
